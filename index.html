@@ -2585,7 +2585,7 @@ html.haswall { --ink: #FFFFFF; --muted: rgba(255,255,255,.82); --line: rgba(255,
   }
   function mm3Upgrade(o, raw) {
     raw = raw || {};
-    ["udhaar", "documents", "warranties"].forEach(function (k) { o[k] = Array.isArray(raw[k]) ? raw[k] : (Array.isArray(o[k]) ? o[k] : []); });
+    ["udhaar", "documents", "warranties", "events", "subs", "smsPending", "smsSeen"].forEach(function (k) { o[k] = Array.isArray(raw[k]) ? raw[k] : (Array.isArray(o[k]) ? o[k] : []); });
     o.personalNotes = Array.isArray(raw.personalNotes) ? raw.personalNotes : (o.personalNotes || []);
     o.personalNotes.forEach(function (n) { if (n.pinned == null) n.pinned = !!n.important; if (!n.color) n.color = ""; });
     o.tx.forEach(function (x) { if (!Array.isArray(x.photos)) x.photos = []; });
@@ -4239,6 +4239,462 @@ html.haswall { --ink: #FFFFFF; --muted: rgba(255,255,255,.82); --line: rgba(255,
     data.emis.forEach(function (e) { if (e.remind) scheduleEmi(e); });
     data.notes.forEach(function (n) { if (n.remind && needsOneShot(n.date, n.repeat)) scheduleNote(n); });
   } } catch (e) {}
+  /* ================= 3.2: bank SMS, fingerprint, monthly summary, events & trips, recharges ================= */
+  (function () {
+    var css = document.createElement("style");
+    css.textContent = [
+      ".mm-card-acc { border: 2px solid var(--accent) !important; }",
+      ".smsrow { border: 1px solid var(--line); border-radius: 14px; padding: 10px; margin-top: 8px; display: grid; gap: 8px; }",
+      ".smsrow .top { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 10px; align-items: center; }",
+      ".smsrow .raw { font-size: .78rem; color: var(--muted); background: var(--surface2, #EEF2F0); border-radius: 8px; padding: 6px 8px; overflow-wrap: anywhere; }",
+      ".smsrow .acts { display: flex; gap: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; }",
+      ".smsrow select, .mm-sel { max-width: 100%; padding: 7px 8px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); font: inherit; font-size: .85rem; }",
+      ".mm-dup { font-size: .76rem; color: #B45309; font-weight: 700; }",
+      ".mm-prog { height: 10px; border-radius: 999px; background: var(--surface2, #EEF2F0); overflow: hidden; margin: 8px 0 4px; }",
+      ".mm-prog i { display: block; height: 100%; border-radius: 999px; }",
+      ".mm-pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: .76rem; font-weight: 800; white-space: nowrap; }",
+      ".mm-red { background: color-mix(in srgb, #DC2626 12%, transparent); color: #DC2626; }",
+      ".mm-amb { background: color-mix(in srgb, #D97706 14%, transparent); color: #B45309; }",
+      ".mm-grn { background: color-mix(in srgb, #16A34A 13%, transparent); color: #15803D; }",
+      ".mm-gry { background: var(--surface2, #EEF2F0); color: var(--muted); }",
+      ".mm-row { display: grid; grid-template-columns: auto minmax(0,1fr) auto; gap: 10px; align-items: center; padding: 10px 0; border-bottom: 1px dashed var(--line); width: 100%; text-align: left; background: none; border-left: 0; border-right: 0; border-top: 0; color: inherit; font: inherit; }",
+      ".mm-row:last-child { border-bottom: 0; }",
+      ".mm-row b { display: block; overflow-wrap: anywhere; }",
+      ".mm-big { font-size: 2rem; font-weight: 800; line-height: 1.1; }",
+      ".mm-two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }",
+      ".mm-two > div { border: 1px solid var(--line); border-radius: 12px; padding: 10px; }",
+      ".mm-emo { font-size: 26px; width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center; background: var(--surface2, #EEF2F0); flex: none; }",
+      ".mm-chips { display: flex; gap: 6px; flex-wrap: wrap; }",
+      ".mm-chips .chip[aria-pressed=true] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }",
+      ".mm-bio { display: inline-flex; align-items: center; justify-content: center; gap: 8px; margin-top: 10px; }",
+      ".mm-bio svg { width: 22px; height: 22px; }"
+    ].join("\n");
+    document.head.appendChild(css);
+  })();
+  function mmEnsure() { ["events", "subs", "smsPending", "smsSeen"].forEach(function (k) { if (!Array.isArray(data[k])) data[k] = []; }); }
+  mmEnsure();
+  function mmNum(v) { var n = Number(String(v || "").replace(/,/g, "")); return isFinite(n) ? Math.round(n * 100) / 100 : 0; }
+  function catByKey(type, k, sk) {
+    var cs = catsOf(type), c = cs.find(function (x) { return x.key === k; });
+    if (!c) c = cs.find(function (x) { return x.key === (type === "income" ? "otherinc" : "other"); }) || cs[0];
+    var s = c && sk ? (c.subs || []).find(function (y) { return y.key === sk; }) : null;
+    return { catId: c ? c.id : null, subId: s ? s.id : null };
+  }
+  function catOptions(type, selCat, selSub, onPick) {
+    var sel = h("select", { class: "mm-sel", onchange: function (e) { var p = e.target.value.split("|"); onPick(p[0], p[1] || null); } });
+    catsOf(type).forEach(function (c) {
+      sel.appendChild(h("option", { value: c.id + "|", text: catName(c) }));
+      (c.subs || []).forEach(function (s) { sel.appendChild(h("option", { value: c.id + "|" + s.id, text: "   " + catName(c) + " › " + subName(s) })); });
+    });
+    sel.value = selCat + "|" + (selSub || "");
+    return sel;
+  }
+  function fpSvg() { var s = h("span", { "aria-hidden": "true" }); s.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18.9 7a8 8 0 0 1 1.1 5v1a6 6 0 0 0 .8 3"/><path d="M8 11a4 4 0 0 1 8 0v1a10 10 0 0 0 .5 3.5"/><path d="M12 11v2a14 14 0 0 0 2.5 8"/><path d="M8 15a18 18 0 0 0 1.8 6"/><path d="M4.9 19a22 22 0 0 1-.9-7v-1a8 8 0 0 1 12-6.95"/></svg>'; return s; }
+
+  /* ---------- 1. Bank SMS ---------- */
+  var BANKS = [[/HDFC/i, "HDFC Bank"], [/SBI|SBIN/i, "SBI"], [/ICICI/i, "ICICI Bank"], [/AXIS/i, "Axis Bank"], [/KOTAK/i, "Kotak Bank"], [/PNB/i, "PNB"], [/BOB|BARODA/i, "Bank of Baroda"],
+    [/CANBNK|CANARA/i, "Canara Bank"], [/UNION|UBOI/i, "Union Bank"], [/IDFC/i, "IDFC First"], [/YESB/i, "Yes Bank"], [/INDUS/i, "IndusInd"], [/FEDBNK|FEDERAL/i, "Federal Bank"], [/PAYTM/i, "Paytm"],
+    [/AIRBNK|AIRTEL/i, "Airtel Payments"], [/MAHABK|MAHB/i, "Bank of Maharashtra"], [/BOIIND|BOI/i, "Bank of India"], [/IOB/i, "IOB"], [/CENTBK/i, "Central Bank"], [/SARASWAT|SRCB/i, "Saraswat Bank"],
+    [/AUBANK/i, "AU Bank"], [/CITI/i, "Citi"], [/HSBC/i, "HSBC"], [/JANA/i, "Jana Bank"], [/EQUITAS/i, "Equitas"], [/KVB/i, "KVB"], [/PHONEPE/i, "PhonePe"], [/GPAY|GOOGLE/i, "Google Pay"]];
+  var SMS_CATS = [
+    [/swiggy|zomato|restaurant|cafe|hotel|dhaba|domino|pizza|kfc|mcdonald|burger/, "food", "eatout"], [/dmart|bigbasket|blinkit|zepto|grocer|kirana|supermarket|reliance fresh|jiomart|more retail/, "food", "grocery"],
+    [/milk|dairy|amul|gokul/, "food", "milk"], [/petrol|fuel|hpcl|bpcl|iocl|indian oil|bharat petroleum|hindustan petroleum|filling/, "travel", "petrol"], [/uber|ola|rapido|auto/, "travel", "auto"],
+    [/fastag|toll/, "travel", "toll"], [/irctc|redbus|msrtc|bus/, "travel", "bus"], [/amazon|flipkart|myntra|meesho|ajio|nykaa/, "shop", null],
+    [/jio|airtel|vodafone|\bvi\b|bsnl|recharge|prepaid/, "bills", "mobile"], [/electric|mseb|mahadiscom|msedcl|bescom|tata power|adani elec|power/, "bills", "elec"],
+    [/broadband|fiber|wifi|act fibernet|hathway/, "bills", "net"], [/tata ?play|dish ?tv|d2h|sun direct|dth/, "bills", "dth"], [/gas|indane|bharatgas|hp gas|mgl/, "bills", "gas"],
+    [/netflix|hotstar|spotify|prime video|youtube|bookmyshow|pvr|inox|sonyliv|zee5/, "fun", "movies"], [/pharma|medical|chemist|apollo|medplus|netmeds|1mg|hospital|clinic/, "health", "med"],
+    [/school|college|fees|tuition/, "edu", "fees"], [/rent/, "home", "rent"]];
+  function parseSms(m) {
+    var from = String(m.from || ""), body = String(m.body || "").replace(/\s+/g, " ").trim(), lo = body.toLowerCase();
+    if (!body || /^\+?\d[\d\s-]{6,}$/.test(from)) return null;
+    if (/otp|one.time.pass|verification code|will be debited|is due|due on|due date|request(ed)?\b|declined|failed|unsuccessful|reversed|mandate|autopay|pre-?approved|offer|cashback up ?to|apply now|statement|min(imum)? amount|limit of|e-?mandate|scheduled/i.test(body)) return null;
+    if (!/(a\/c|a\/c\.|acct|account|\bac\b|card|upi|vpa|imps|neft|rtgs|wallet)/i.test(body)) return null;
+    var am = body.match(/(?:rs\.?|inr|₹)\s*:?\s*([\d,]+(?:\.\d{1,2})?)/i); if (!am) return null;
+    var amount = mmNum(am[1]); if (!(amount > 0)) return null;
+    var di = lo.search(/debited|spent|paid|sent|withdrawn|purchase|txn of|transferred|deducted|\bdr\b/), ci = lo.search(/credited|received|deposited|refund|\bcr\b/);
+    if (di < 0 && ci < 0) return null;
+    var type = (ci >= 0 && (di < 0 || ci < di)) ? "income" : "expense";
+    var bank = ""; BANKS.some(function (b) { if (b[0].test(from) || b[0].test(body.slice(0, 40))) { bank = b[1]; return true; } return false; });
+    if (!bank) { var code = from.replace(/^[A-Z]{2}-/i, "").replace(/-[A-Z]$/i, ""); if (!/^[A-Z]{4,9}$/i.test(code)) return null; bank = code.toUpperCase(); }
+    var who = "", v = body.match(/(?:to|from|vpa|by)\s*:?\s*([a-z0-9._-]{2,}@[a-z]{2,})/i);
+    if (v) who = v[1].split("@")[0].replace(/[._-]+/g, " ").replace(/\d{4,}/g, "").trim();
+    if (!who) { var semi = body.match(/;\s*([A-Za-z][A-Za-z0-9 &.'-]{1,30}?)\s+credited/i); if (semi && type === "expense") who = semi[1].trim(); }
+    if (!who && type === "income") { var fm = body.match(/from\s+([A-Za-z][A-Za-z0-9 &.'-]{1,30}?)(?=\s+(?:on|via|ref|upi|a\/c|ac|to|is|for|dated|txn|avl|\d)|[.,;]|$)/i); if (fm) who = fm[1].trim(); }
+    if (!who) { var mm = body.match(type === "income" ? /(?:from|by)\s+([A-Za-z][A-Za-z0-9 &.'-]{1,30}?)(?=\s+(?:on|via|ref|upi|a\/c|ac|to|is|for|dated|txn|\d)|[.,;]|$)/i : /(?:at|to|towards|info:?|merchant)\s+([A-Za-z][A-Za-z0-9 &.'*-]{1,30}?)(?=\s+(?:on|via|ref|upi|avl|a\/c|ac|using|from|is|for|dated|txn|\d)|[.,;]|$)/i); if (mm) who = mm[1].trim(); }
+    who = who.replace(/^(neft|imps|rtgs|upi|vpa)\s+(from\s+)?/i, "").replace(/\s+(salary|sal)$/i, "").trim();
+    if (/^(your|a\/c|ac|account|card|the|bank|upi|beneficiary|neft|imps)$/i.test(who)) who = "";
+    who = who.replace(/\*/g, " ").replace(/\s+/g, " ").trim().slice(0, 30);
+    if (who) who = who.toLowerCase().replace(/\b[a-z]/g, function (x) { return x.toUpperCase(); });
+    var mode = /upi|vpa/i.test(body) ? "upi" : /card|pos\b/i.test(body) ? "card" : "bank";
+    var c;
+    if (type === "income") c = catByKey("income", /salary|\bsal\b|payroll/i.test(body) ? "salary" : "otherinc", null);
+    else { var hay = (who + " " + lo).toLowerCase(), hit = null; SMS_CATS.some(function (r) { if (r[0].test(hay)) { hit = r; return true; } return false; }); c = hit ? catByKey("expense", hit[1], hit[2]) : catByKey("expense", "other", null); }
+    var ts = Number(m.date) || Date.now();
+    return { id: String(m.id), ts: ts, date: key(new Date(ts)), type: type, amount: amount, who: who || bank, bank: bank, mode: mode, catId: c.catId, subId: c.subId, raw: body.slice(0, 160) };
+  }
+  function smsPlugin() { return isNative() ? plugins().MMSms : null; }
+  var smsBusy = false;
+  function scanSms(force) {
+    mmEnsure(); var P = smsPlugin(), st = data.settings;
+    if (!P || !st.smsOn || smsBusy) return Promise.resolve(0);
+    smsBusy = true;
+    return P.read({ since: Math.max(0, (st.smsSince || 0)), limit: 300 }).then(function (r) {
+      var list = (r && r.messages) || [], added = 0, maxTs = st.smsSince || 0, seen = {};
+      data.smsSeen.forEach(function (i) { seen[i] = 1; }); data.smsPending.forEach(function (x) { seen[x.id] = 1; });
+      list.forEach(function (m) { var ts = Number(m.date) || 0; if (ts > maxTs) maxTs = ts; if (seen[String(m.id)]) return; var p = parseSms(m); if (p) { data.smsPending.push(p); added++; } else data.smsSeen.push(String(m.id)); });
+      data.smsPending.sort(function (a, b) { return b.ts - a.ts; });
+      if (data.smsSeen.length > 800) data.smsSeen = data.smsSeen.slice(-800);
+      st.smsSince = maxTs; save();
+      if (added && (screen === "home" || screen === "sms")) render();
+      return added;
+    }).catch(function () { return 0; }).then(function (n) { smsBusy = false; return n; });
+  }
+  function smsDup(p) { return data.tx.some(function (x) { return x.type === p.type && Math.abs(x.amount - p.amount) < 0.01 && x.date === p.date; }); }
+  function smsAdd(p, silent) {
+    if (!cat(p.catId)) { var c = catByKey(p.type, p.type === "income" ? "otherinc" : "other"); p.catId = c.catId; p.subId = null; }
+    data.tx.push({ id: uid(), type: p.type, amount: p.amount, catId: p.catId, subId: p.subId || null, date: p.date, mode: p.mode, accountId: "", note: (p.who + " · " + p.bank).slice(0, 80), photos: [], createdAt: Date.now(), fromSms: true });
+    smsDrop(p);
+    if (!silent) { toast(L("Added ", "जोडले ") + money(p.amount)); render(); }
+  }
+  function smsDrop(p) { data.smsPending = data.smsPending.filter(function (x) { return x.id !== p.id; }); data.smsSeen.push(p.id); save(); }
+  function smsRow(p) {
+    var c = cat(p.catId), s = c ? sub(c, p.subId) : null;
+    return h("div", { class: "smsrow" },
+      h("div", { class: "top" }, catIcon(c, s, 40), h("div", null, h("b", { class: p.type === "income" ? "pos" : "", text: (p.type === "income" ? "+ " : "") + money(p.amount) + " · " + p.who }),
+        h("div", { class: "small muted", text: t("m_" + p.mode) + " · " + p.bank + " · " + F.date.format(parse(p.date)) }), smsDup(p) ? h("div", { class: "mm-dup", text: L("⚠ Maybe already added (same amount, same day)", "⚠ कदाचित आधीच जोडले आहे") }) : null)),
+      h("div", { class: "raw", text: p.raw }),
+      h("div", { class: "acts" }, catOptions(p.type, p.catId, p.subId, function (ci, si) { p.catId = ci; p.subId = si; save(); render(); }),
+        h("span", { class: "row", style: "gap:8px" }, h("button", { class: "btn sm", type: "button", onclick: function () { smsDrop(p); render(); }, text: L("Ignore", "नको") }),
+          h("button", { class: "btn sm primary", type: "button", onclick: function () { smsAdd(p); }, text: L("Add", "जोडा") }))));
+  }
+  function smsAddAll() { var l = data.smsPending.slice(), tot = 0; l.forEach(function (p) { tot += p.amount; smsAdd(p, true); }); save(); toast(L("Added ", "जोडले ") + l.length); render(); }
+  function smsTurnOn() {
+    var P = smsPlugin();
+    if (!P) { toast(L("Works only in the Android app", "फक्त Android अ‍ॅपमध्ये चालते")); return; }
+    P.request().then(function (r) {
+      if (!r || !r.granted) { toast(L("SMS permission not given", "SMS परवानगी मिळाली नाही")); return; }
+      var st = data.settings; st.smsOn = true; if (!st.smsSince) st.smsSince = Date.now() - 7 * 86400000; save(); render();
+      scanSms().then(function (n) { toast(n ? L(n + " bank SMS found", n + " बँक SMS सापडले") : L("No new bank SMS", "नवीन बँक SMS नाहीत")); render(); });
+    }).catch(function () { toast(L("SMS permission not given", "SMS परवानगी मिळाली नाही")); });
+  }
+  function smsCard(limit) {
+    var st = data.settings, pend = data.smsPending;
+    if (!isNative()) return null;
+    if (!st.smsOn) {
+      if (st.smsPromoHide) return null;
+      return h("section", { class: "card" }, h("div", { class: "spread" }, h("b", { text: L("📩 Auto-add from bank SMS", "📩 बँक SMS मधून आपोआप खर्च") }), h("button", { class: "linkbtn", type: "button", onclick: function () { st.smsPromoHide = true; save(); render(); }, text: L("Hide", "लपवा") })),
+        h("p", { class: "hint", text: L("Reads only bank messages on this phone. Nothing is sent anywhere.", "फक्त या फोनवरील बँक मेसेज वाचते. काहीही बाहेर जात नाही.") }),
+        h("button", { class: "btn primary block", type: "button", onclick: smsTurnOn, text: L("Turn on", "सुरू करा") }));
+    }
+    if (!pend.length) return null;
+    var card = h("section", { class: "card mm-card-acc" }, h("div", { class: "spread" }, h("h2", { text: L("📩 " + pend.length + " new bank SMS", "📩 " + pend.length + " नवीन बँक SMS") }), h("span", { class: "mm-pill mm-amb", text: L("Auto-read", "आपोआप") })),
+      h("p", { class: "small muted", text: L("Tap Add to save. Check the category first.", "जोडा दाबा. आधी श्रेणी तपासा.") }));
+    pend.slice(0, limit || 99).forEach(function (p) { card.appendChild(smsRow(p)); });
+    var btns = h("div", { class: "row", style: "gap:8px;margin-top:10px" });
+    if (limit && pend.length > limit) btns.appendChild(h("button", { class: "btn", type: "button", style: "flex:1", onclick: function () { go("sms"); }, text: L("See all " + pend.length, "सर्व " + pend.length + " पहा") }));
+    btns.appendChild(h("button", { class: "btn primary", type: "button", style: "flex:1", onclick: smsAddAll, text: L("✓ Add all " + pend.length, "✓ सर्व " + pend.length + " जोडा") }));
+    card.appendChild(btns);
+    return card;
+  }
+  function smsScreen() { mmEnsure();
+    var st = data.settings, out = [];
+    out.push(h("section", { class: "card" },
+      h("div", { class: "spread" }, h("span", null, h("b", { style: "display:block", text: L("Read bank SMS", "बँक SMS वाचा") }), h("span", { class: "small muted", text: L("Only bank messages. Nothing leaves the phone.", "फक्त बँक मेसेज. काहीही फोनबाहेर जात नाही.") })),
+        isNative() ? toggleBtn(st.smsOn, function (v) { if (v) smsTurnOn(); else { st.smsOn = false; save(); render(); } }, L("Read bank SMS", "बँक SMS वाचा")) : null),
+      !isNative() ? h("p", { class: "hint", text: L("This works only in the Android app.", "हे फक्त Android अ‍ॅपमध्ये चालते.") }) : null,
+      st.smsOn ? h("button", { class: "btn block", type: "button", style: "margin-top:10px", onclick: function () { scanSms().then(function (n) { toast(n ? L(n + " new", n + " नवीन") : L("No new bank SMS", "नवीन बँक SMS नाहीत")); render(); }); }, text: L("Check messages now", "आत्ता मेसेज तपासा") }) : null));
+    var c = smsCard(0); out.push(c || h("section", { class: "card" }, empty(L("Nothing new", "नवीन काही नाही"), L("New bank SMS will show here and on Home.", "नवीन बँक SMS इथे आणि होमवर दिसतील."))));
+    return out;
+  }
+
+  /* ---------- 2. Fingerprint ---------- */
+  function bioPlugin() { return isNative() ? plugins().MMBiometric : null; }
+  var bioLastAuto = 0, bioOpen = false;
+  function bioAuth(onOk) {
+    var P = bioPlugin(); if (!P || bioOpen) return;
+    bioOpen = true;
+    P.auth({ title: "Money Masala", subtitle: L("Touch the fingerprint sensor", "बोटाचा ठसा लावा"), cancel: L("Use PIN", "PIN वापरा") })
+      .then(function (r) { bioOpen = false; if (r && r.ok) onOk(); }).catch(function () { bioOpen = false; });
+  }
+  var _pinScreen32 = pinScreen;
+  pinScreen = function (title, sub, onOk) {
+    var out = _pinScreen32(title, sub, onOk);
+    if (!hasPin() || !data.settings.bioOn || !bioPlugin()) return out;
+    var box = out[0], b = h("button", { class: "btn block mm-bio", type: "button", style: "max-width:260px", onclick: function () { bioAuth(onOk); } }, fpSvg(), h("span", { text: L("Use fingerprint", "बोटाचा ठसा वापरा") }));
+    if (box && box.appendChild) box.appendChild(b);
+    if (Date.now() - bioLastAuto > 4000) { bioLastAuto = Date.now(); setTimeout(function () { if (document.body.contains(b)) bioAuth(onOk); }, 300); }
+    return out;
+  };
+  var _security32 = SCREENS.security;
+  SCREENS.security = function () {
+    var out = _security32();
+    if (!isNative() || !hasPin() || !Array.isArray(out)) return out;
+    var st = data.settings;
+    out.splice(1, 0, h("section", { class: "card" }, h("div", { class: "spread" },
+      h("span", null, h("b", { style: "display:block", text: L("Unlock with fingerprint", "बोटाच्या ठशाने उघडा") }), h("span", { class: "small muted", text: L("App lock and My documents. Passwords still use the master password.", "अ‍ॅप लॉक व माझी कागदपत्रे. पासवर्डसाठी मुख्य पासवर्डच लागेल.") })),
+      toggleBtn(st.bioOn, function (v) {
+        if (!v) { st.bioOn = false; save(); render(); return; }
+        var P = bioPlugin(); if (!P) { toast(L("Fingerprint not available", "फिंगरप्रिंट उपलब्ध नाही")); return; }
+        P.check().then(function (r) {
+          if (!r || !r.available) { toast(L("Set up a fingerprint in phone Settings first", "आधी फोन सेटिंग्जमध्ये फिंगरप्रिंट सेट करा")); return; }
+          bioAuth(function () { st.bioOn = true; save(); toast(L("Fingerprint unlock is on", "फिंगरप्रिंट सुरू")); render(); });
+        }).catch(function () { toast(L("Fingerprint not available", "फिंगरप्रिंट उपलब्ध नाही")); });
+      }, L("Unlock with fingerprint", "बोटाच्या ठशाने उघडा")))));
+    return out;
+  };
+
+  /* ---------- 4. Monthly summary ---------- */
+  var sumMonth = null;
+  function prevMonthKey(m) { var p = m.split("-").map(Number); return key(new Date(p[0], p[1] - 2, 1)).slice(0, 7); }
+  function monthLabel(m) { var p = m.split("-").map(Number); return F.month.format(new Date(p[0], p[1] - 1, 1)); }
+  function monthStats(m) {
+    var list = data.tx.filter(function (x) { return x.date.slice(0, 7) === m; }), ex = list.filter(function (x) { return x.type === "expense"; });
+    var by = {}; ex.forEach(function (x) { by[x.catId] = (by[x.catId] || 0) + x.amount; });
+    return { exp: sum(ex), inc: sum(list.filter(function (x) { return x.type === "income"; })), n: ex.length, by: by };
+  }
+  function summaryScreen() { mmEnsure();
+    if (!sumMonth) sumMonth = prevMonthKey(monthKey());
+    var m = sumMonth, s = monthStats(m), pm = prevMonthKey(m), p = monthStats(pm), diff = s.exp - p.exp, out = [];
+    if (data.settings.sumSeen !== m && m === prevMonthKey(monthKey())) { data.settings.sumSeen = m; save(); }
+    out.push(h("section", { class: "card" }, h("div", { class: "spread" },
+      h("button", { class: "btn sm", type: "button", onclick: function () { sumMonth = prevMonthKey(m); render(); }, text: "‹" }), h("b", { text: monthLabel(m) }),
+      h("button", { class: "btn sm", type: "button", disabled: m >= monthKey() ? true : null, onclick: function () { var q = m.split("-").map(Number); sumMonth = key(new Date(q[0], q[1], 1)).slice(0, 7); render(); }, text: "›" }))));
+    out.push(h("section", { class: "card" }, h("span", { class: "small muted", text: L("Total spent", "एकूण खर्च") }), h("div", { class: "mm-big num", text: money(s.exp) }),
+      p.exp || s.exp ? h("span", { class: "mm-pill " + (diff > 0 ? "mm-red" : "mm-grn"), text: (diff > 0 ? "▲ " : "▼ ") + money(Math.abs(diff)) + L(" vs " + monthLabel(pm), " " + monthLabel(pm) + " पेक्षा") }) : null,
+      h("div", { class: "mm-two" }, h("div", null, h("span", { class: "small muted", text: L("Income", "उत्पन्न") }), h("b", { class: "pos num", style: "display:block", text: money(s.inc) })),
+        h("div", null, h("span", { class: "small muted", text: L("Saved", "बचत") }), h("b", { class: "num" + (s.inc - s.exp < 0 ? " neg" : ""), style: "display:block", text: (s.inc - s.exp < 0 ? "−" : "") + money(Math.abs(s.inc - s.exp)) })))));
+    var top = Object.keys(s.by).map(function (id) { return { c: cat(id), a: s.by[id], pa: p.by[id] || 0 }; }).sort(function (a, b) { return b.a - a.a; });
+    if (top.length) {
+      var mx = top[0].a, card = h("section", { class: "card" }, h("h2", { text: L("Top categories", "जास्त खर्चाच्या श्रेणी") }));
+      top.slice(0, 5).forEach(function (x) {
+        card.appendChild(h("div", { style: "margin-top:8px" }, h("div", { class: "spread" }, h("span", { class: "row", style: "gap:8px" }, catIcon(x.c, null, 28), h("b", { text: x.c ? catName(x.c) : "—" })), h("b", { class: "num", text: money(x.a) })),
+          h("div", { class: "mm-prog" }, h("i", { style: "width:" + Math.max(4, Math.round(x.a / mx * 100)) + "%;background:" + (x.c ? x.c.color : "#64748B") }))));
+      });
+      out.push(card);
+      var jump = top.slice().sort(function (a, b) { return (b.a - b.pa) - (a.a - a.pa); })[0];
+      if (jump && jump.a - jump.pa > 0 && jump.pa > 0) out.push(h("section", { class: "card" }, h("b", { text: L("💡 Biggest jump: ", "💡 सर्वात जास्त वाढ: ") + (jump.c ? catName(jump.c) : "") + " +" + money(jump.a - jump.pa) }),
+        h("div", { class: "small muted", text: L(monthLabel(pm) + ": ", monthLabel(pm) + ": ") + money(jump.pa) + " → " + money(jump.a) })));
+    } else out.push(h("section", { class: "card" }, empty(L("No expenses this month", "या महिन्यात खर्च नाही"), "")));
+    return out;
+  }
+  function summaryHomeCard() {
+    var d = today().getDate(), pm = prevMonthKey(monthKey());
+    if (d > 7 || data.settings.sumSeen === pm || !data.tx.some(function (x) { return x.date.slice(0, 7) === pm; })) return null;
+    var s = monthStats(pm);
+    return h("button", { class: "card mm-card-acc", type: "button", style: "text-align:left;width:100%", onclick: function () { sumMonth = pm; go("summary"); } },
+      h("b", { style: "display:block", text: L("📊 Your " + monthLabel(pm) + " summary is ready", "📊 " + monthLabel(pm) + " चा हिशोब तयार आहे") }),
+      h("span", { class: "small muted", text: L("Spent ", "खर्च ") + money(s.exp) + L(" · tap to see", " · पाहण्यासाठी दाबा") }));
+  }
+  function scheduleSummaryNotif() {
+    if (!LN()) return;
+    var n = today(), at = new Date(n.getFullYear(), n.getMonth() + 1, 1, 9, 0), ml = F.monthName.format(new Date(n.getFullYear(), n.getMonth(), 1));
+    notifyAt(777000001, L("📊 Your " + ml + " summary is ready", "📊 " + ml + " चा हिशोब तयार"), L("See where your money went last month. Tap to open Money Masala.", "मागच्या महिन्यात पैसे कुठे गेले ते पहा."), at);
+  }
+
+  /* ---------- 5. Events & trips ---------- */
+  var EV_EMO = ["🏖️", "🪔", "💍", "🎂", "✈️", "🛕", "🏠", "🎉", "🚗", "🎓"];
+  var evForm = null, evView = "";
+  function evSpent(ev) { return sum(data.tx.filter(function (x) { return x.eventId === ev.id && x.type === "expense"; })); }
+  function evActive(ev, k) { k = k || key(today()); return (!ev.start || k >= ev.start) && (!ev.end || k <= ev.end); }
+  function evStatus(ev) { var k = key(today()), sp = evSpent(ev); if (ev.budget && sp > ev.budget) return ["mm-red", L("Over budget", "बजेटपेक्षा जास्त")]; if (evActive(ev)) return ["mm-grn", L("Active", "चालू")]; if (ev.start && k < ev.start) return ["mm-gry", L("Upcoming", "येणारे")]; return ["mm-gry", L("Done", "संपले")]; }
+  function evCard(ev, big) {
+    var sp = evSpent(ev), pct = ev.budget ? Math.min(100, Math.round(sp / ev.budget * 100)) : 0, stt = evStatus(ev), n = data.tx.filter(function (x) { return x.eventId === ev.id; }).length;
+    var dates = [ev.start ? F.short.format(parse(ev.start)) : "", ev.end ? F.short.format(parse(ev.end)) : ""].filter(Boolean).join(" – ");
+    var el = h(big ? "section" : "button", { class: "card" + (evActive(ev) ? " mm-card-acc" : ""), type: big ? null : "button", style: "text-align:left;width:100%;display:block", onclick: big ? null : function () { evView = ev.id; go("event"); } },
+      h("div", { class: "row", style: "gap:12px" }, h("span", { class: "mm-emo", text: ev.icon || "🎉" }), h("div", { style: "flex:1;min-width:0" }, h("b", { style: "display:block", text: ev.name }), h("span", { class: "small muted", text: [dates, n + L(" expenses", " खर्च")].filter(Boolean).join(" · ") })), h("span", { class: "mm-pill " + stt[0], text: stt[1] })),
+      ev.budget ? h("div", { class: "mm-prog" }, h("i", { style: "width:" + Math.max(3, pct) + "%;background:" + (sp > ev.budget ? "#DC2626" : "var(--accent)") })) : null,
+      h("div", { class: "spread small" }, h("span", null, h("b", { class: "num", text: money(sp) }), L(" spent", " खर्च")), ev.budget ? h("span", { class: "muted", text: sp > ev.budget ? L("Budget ", "बजेट ") + money(ev.budget) : money(ev.budget - sp) + L(" left of ", " बाकी, एकूण ") + money(ev.budget) }) : null));
+    return el;
+  }
+  function eventsScreen() { mmEnsure();
+    var out = [], list = data.events.slice().sort(function (a, b) { var aa = evActive(a) ? 0 : 1, bb = evActive(b) ? 0 : 1; return aa - bb || String(b.start || "").localeCompare(String(a.start || "")); });
+    if (!list.length) out.push(h("section", { class: "card" }, empty(L("No events or trips yet", "अजून कार्यक्रम/सहल नाही"), L("Make one for Diwali, a wedding or a trip, then pick it when you add expenses.", "दिवाळी, लग्न किंवा सहलीसाठी बनवा, मग खर्च जोडताना निवडा."))));
+    list.forEach(function (ev) { out.push(evCard(ev)); });
+    out.push(h("button", { class: "btn primary block", type: "button", onclick: function () { evForm = { id: null, name: "", icon: "🏖️", budget: "", start: key(today()), end: "", msg: "" }; go("eventform"); }, text: L("+ New event or trip", "+ नवीन कार्यक्रम / सहल") }));
+    return out;
+  }
+  function eventScreen() { mmEnsure();
+    var ev = data.events.find(function (x) { return x.id === evView; }); if (!ev) { go("events"); return []; }
+    var tx = data.tx.filter(function (x) { return x.eventId === ev.id; }), by = {};
+    tx.filter(function (x) { return x.type === "expense"; }).forEach(function (x) { by[x.catId] = (by[x.catId] || 0) + x.amount; });
+    var out = [evCard(ev, true)], keys = Object.keys(by).sort(function (a, b) { return by[b] - by[a]; });
+    if (keys.length) { var c = h("section", { class: "card" }, h("h2", { text: L("By category", "श्रेणीनुसार") })); keys.forEach(function (id) { var cc = cat(id); c.appendChild(h("div", { class: "spread", style: "padding:5px 0" }, h("span", { class: "row", style: "gap:8px" }, catIcon(cc, null, 26), h("span", { text: cc ? catName(cc) : "—" })), h("b", { class: "num", text: money(by[id]) }))); }); out.push(c); }
+    out.push(h("section", { class: "card", style: "padding-top:2px" }, tx.length ? groupedList(tx) : empty(L("No expenses yet", "अजून खर्च नाही"), L("When you add an expense, pick this event.", "खर्च जोडताना हा कार्यक्रम निवडा."))));
+    out.push(h("div", { class: "row", style: "gap:8px" },
+      h("button", { class: "btn", type: "button", style: "flex:1", onclick: function () { evForm = { id: ev.id, name: ev.name, icon: ev.icon, budget: ev.budget ? String(ev.budget) : "", start: ev.start || "", end: ev.end || "", msg: "" }; go("eventform"); }, text: t("edit") }),
+      h("button", { class: "btn primary", type: "button", style: "flex:1", onclick: function () { form = newForm(); form.eventId = ev.id; go("add"); }, text: L("+ Add expense", "+ खर्च जोडा") })));
+    return out;
+  }
+  function eventFormScreen() {
+    var f = evForm; if (!f) { go("events"); return []; }
+    return [h("form", { class: "card", novalidate: true, onsubmit: function (e) {
+      e.preventDefault();
+      var name = (f.name || "").trim(); if (!name) { f.msg = L("Enter a name", "नाव टाका"); render(); return; }
+      if (f.start && f.end && f.end < f.start) { f.msg = L("End date is before start date", "शेवटची तारीख सुरुवातीच्या आधी आहे"); render(); return; }
+      var rec = { name: name.slice(0, 40), icon: f.icon, budget: mmNum(f.budget), start: f.start || "", end: f.end || "" };
+      if (f.id) Object.assign(data.events.find(function (x) { return x.id === f.id; }) || {}, rec); else { rec.id = uid(); rec.createdAt = Date.now(); data.events.push(rec); f.id = rec.id; }
+      save(); evView = f.id; evForm = null; toast(L("Saved", "जतन केले")); go("event");
+    } },
+      h("div", { class: "mm-chips" }, EV_EMO.map(function (e) { return h("button", { class: "chip", type: "button", "aria-pressed": String(f.icon === e), style: "font-size:20px", onclick: function () { f.icon = e; render(); }, text: e }); })),
+      fld(L("Name", "नाव"), h("input", { type: "text", maxlength: "40", placeholder: L("e.g. Goa trip, Diwali 2026", "उदा. गोवा सहल, दिवाळी"), value: f.name, oninput: function (e) { f.name = e.target.value; } })),
+      fld(L("Budget (optional)", "बजेट (ऐच्छिक)"), h("input", { type: "number", inputmode: "decimal", min: "0", placeholder: "0", value: f.budget, oninput: function (e) { f.budget = e.target.value; } })),
+      h("div", { class: "mm-two" }, fld(L("From", "पासून"), h("input", { type: "date", value: f.start, onchange: function (e) { f.start = e.target.value; } })), fld(L("To", "पर्यंत"), h("input", { type: "date", value: f.end, onchange: function (e) { f.end = e.target.value; } }))),
+      h("p", { class: "msg err", role: "status", text: f.msg }),
+      h("button", { class: "btn primary block", type: "submit", text: t("save") }),
+      f.id ? h("button", { class: "btn danger block", type: "button", style: "margin-top:8px", onclick: function () {
+        if (!confirm(L("Delete this event? Its expenses stay, only the event tag is removed.", "हा कार्यक्रम काढायचा? खर्च राहतील."))) return;
+        data.events = data.events.filter(function (x) { return x.id !== f.id; }); data.tx.forEach(function (x) { if (x.eventId === f.id) x.eventId = ""; }); save(); evForm = null; go("events");
+      }, text: t("del") }) : null)];
+  }
+  var _newForm32 = newForm;
+  newForm = function () { var f = _newForm32(), a = data.events.filter(function (ev) { return evActive(ev); }); f.eventId = a.length === 1 ? a[0].id : ""; return f; };
+  var _editForm32 = editForm;
+  editForm = function (x) { var f = _editForm32(x); f.eventId = x.eventId || ""; return f; };
+  var _submit32 = mm3Submit;
+  mm3Submit = function () {
+    var f = form; if (!f) return _submit32();
+    var ev = f.eventId || "", id = f.id, n0 = data.tx.length;
+    _submit32();
+    if (form === f) return; /* not saved (error shown) */
+    var x = id ? data.tx.find(function (y) { return y.id === id; }) : (data.tx.length > n0 ? data.tx[data.tx.length - 1] : null);
+    if (x) { if (ev) x.eventId = ev; else delete x.eventId; save(); }
+  };
+  function eventChips(f) {
+    if (f.type !== "expense" || !data.events.length) return null;
+    var k = f.date || key(today()), list = data.events.filter(function (ev) { return ev.id === f.eventId || !ev.end || daysBetween(ev.end, k) <= 30; });
+    if (!list.length) return null;
+    return h("section", { class: "card", style: "padding:10px 14px" }, h("div", { class: "mm-chips", style: "align-items:center" }, h("span", { class: "small muted", text: L("Event:", "कार्यक्रम:") }),
+      list.map(function (ev) { return h("button", { class: "chip", type: "button", "aria-pressed": String(f.eventId === ev.id), onclick: function () { f.eventId = f.eventId === ev.id ? "" : ev.id; render(); }, text: (ev.icon || "🎉") + " " + ev.name }); }),
+      h("button", { class: "chip", type: "button", "aria-pressed": String(!f.eventId), onclick: function () { f.eventId = ""; render(); }, text: L("None", "काही नाही") })));
+  }
+  var _add32 = SCREENS.add;
+  SCREENS.add = function () {
+    var out = _add32();
+    mmEnsure(); if (form && Array.isArray(out)) { var c = eventChips(form); if (c) out.splice(1, 0, c); }
+    return out;
+  };
+
+  /* ---------- 9. Recharges & subscriptions ---------- */
+  var SUB_KINDS = { mobile: ["📱", "#2563EB", "bills", "mobile", "Mobile recharge", "मोबाईल रिचार्ज"], dth: ["📺", "#7C3AED", "bills", "dth", "DTH / cable", "DTH / केबल"], ott: ["🎬", "#DC2626", "fun", "movies", "OTT (Netflix etc.)", "OTT (नेटफ्लिक्स इ.)"],
+    elec: ["💡", "#CA8A04", "bills", "elec", "Electricity", "वीज बिल"], net: ["🌐", "#16A34A", "bills", "net", "Wi-Fi / internet", "वाय-फाय / इंटरनेट"], other: ["🔁", "#64748B", "bills", null, "Other", "इतर"] };
+  var SUB_CYCLES = [["28d", "28 days", "२८ दिवस"], ["56d", "56 days", "५६ दिवस"], ["84d", "84 days", "८४ दिवस"], ["month", "Every month", "दर महिन्याला"], ["quarter", "Every 3 months", "दर ३ महिन्यांनी"], ["year", "Every year", "दर वर्षी"]];
+  var subForm = null;
+  function cycleName(c) { var x = SUB_CYCLES.find(function (p) { return p[0] === c; }) || SUB_CYCLES[3]; return L(x[1], x[2]); }
+  function subAdvance(k, c) {
+    var d = parse(k);
+    if (/^\d+d$/.test(c)) return key(addDays(d, parseInt(c, 10)));
+    var mths = { month: 1, quarter: 3, year: 12 }[c] || 1, m0 = new Date(d.getFullYear(), d.getMonth() + mths, 1);
+    return key(new Date(m0.getFullYear(), m0.getMonth(), Math.min(d.getDate(), monthEnd(m0).getDate())));
+  }
+  function subMonthly(s) { var c = s.cycle; if (/^\d+d$/.test(c)) return s.amount * 30 / parseInt(c, 10); return s.amount / ({ month: 1, quarter: 3, year: 12 }[c] || 1); }
+  function subSchedule(s) {
+    if (!LN() || !s.nid) return;
+    cancelN([s.nid, s.nid + 1]);
+    if (!s.remind) return;
+    var k = s.next, body = s.name + " · " + money(s.amount);
+    notifyAt(s.nid, L("🔔 Renews in 2 days", "🔔 २ दिवसांत रिन्यू"), body + L(" on ", " · ") + F.date.format(parse(k)), at9(k, -2));
+    notifyAt(s.nid + 1, L("🔔 Renews today", "🔔 आज रिन्यू"), body, at9(k, 0));
+  }
+  function subPaid(s) {
+    var kd = SUB_KINDS[s.kind] || SUB_KINDS.other, c = catByKey("expense", kd[2], kd[3]);
+    data.tx.push({ id: uid(), type: "expense", amount: s.amount, catId: c.catId, subId: c.subId, date: key(today()), mode: "upi", accountId: "", note: s.name.slice(0, 80), photos: [], createdAt: Date.now() });
+    s.next = subAdvance(s.next, s.cycle);
+    while (s.next < key(today())) s.next = subAdvance(s.next, s.cycle);
+    save(); subSchedule(s); toast(L("Paid · added ", "भरले · जोडले ") + money(s.amount) + L(" · next ", " · पुढचे ") + F.short.format(parse(s.next))); render();
+  }
+  function subsScreen() { mmEnsure();
+    var tk = key(today()), list = data.subs.slice().sort(function (a, b) { return a.next < b.next ? -1 : a.next > b.next ? 1 : 0; }), out = [];
+    var tot = 0; list.forEach(function (s) { tot += subMonthly(s); });
+    if (list.length) {
+      var nx = list[0], dl = daysBetween(tk, nx.next);
+      out.push(h("section", { class: "card" }, h("div", { class: "spread" }, h("span", null, h("span", { class: "small muted", text: L("About every month", "दर महिन्याला साधारण") }), h("div", { class: "mm-big num", text: money(Math.round(tot)) })),
+        h("span", { style: "text-align:right" }, h("span", { class: "small muted", style: "display:block", text: L("Next renewal", "पुढचे रिन्यू") }), h("b", { style: "color:" + (dl <= 2 ? "#DC2626" : "inherit"), text: nx.name + " · " + (dl < 0 ? L("overdue", "थकीत") : dl === 0 ? L("today", "आज") : L("in " + dl + " days", dl + " दिवसांत")) })))));
+    }
+    var card = h("section", { class: "card" });
+    if (!list.length) card.appendChild(empty(L("No recharges yet", "अजून रिचार्ज नाहीत"), L("Add mobile, DTH, Netflix, electricity or Wi-Fi. We'll remind you 2 days before.", "मोबाईल, DTH, नेटफ्लिक्स, वीज, वाय-फाय जोडा. २ दिवस आधी आठवण करू.")));
+    list.forEach(function (s) {
+      var kd = SUB_KINDS[s.kind] || SUB_KINDS.other, dl = daysBetween(tk, s.next);
+      var pill = dl < 0 ? ["mm-red", L("Overdue", "थकीत")] : dl === 0 ? ["mm-red", L("Today", "आज")] : dl <= 3 ? ["mm-red", dl + L(" days", " दिवस")] : dl <= 10 ? ["mm-amb", dl + L(" days", " दिवस")] : ["mm-gry", dl + L(" days", " दिवस")];
+      card.appendChild(h("div", { class: "mm-row" },
+        h("span", { class: "mm-emo", style: "font-size:22px;width:42px;height:42px", text: kd[0] }),
+        h("button", { type: "button", style: "background:none;border:0;padding:0;text-align:left;color:inherit;font:inherit;min-width:0", onclick: function () { subForm = Object.assign({ msg: "" }, s, { amount: String(s.amount) }); go("subform"); } },
+          h("b", { text: s.name + " " + money(s.amount) }), h("span", { class: "small muted", text: cycleName(s.cycle) + " · " + L("renews ", "रिन्यू ") + F.short.format(parse(s.next)) })),
+        h("span", { style: "display:grid;gap:6px;justify-items:end" }, h("span", { class: "mm-pill " + pill[0], text: pill[1] }), h("button", { class: "btn sm", type: "button", onclick: function () { subPaid(s); }, text: L("Paid", "भरले") }))));
+    });
+    out.push(card);
+    out.push(h("p", { class: "hint", text: L("Tap “Paid” to add the expense and move to the next date. Reminders come 2 days before and on the day.", "“भरले” दाबल्यावर खर्च जोडला जाईल आणि पुढची तारीख येईल. २ दिवस आधी व त्या दिवशी आठवण.") }));
+    out.push(h("button", { class: "btn primary block", type: "button", onclick: function () { subForm = { id: null, name: "", kind: "mobile", amount: "", cycle: "28d", next: key(addDays(today(), 28)), remind: true, msg: "" }; go("subform"); }, text: L("+ Add recharge or subscription", "+ रिचार्ज / सबस्क्रिप्शन जोडा") }));
+    return out;
+  }
+  function subFormScreen() {
+    var f = subForm; if (!f) { go("subs"); return []; }
+    var cyc = h("select", { class: "mm-sel", onchange: function (e) { f.cycle = e.target.value; } }); SUB_CYCLES.forEach(function (c) { cyc.appendChild(h("option", { value: c[0], text: L(c[1], c[2]) })); }); cyc.value = f.cycle;
+    return [h("form", { class: "card", novalidate: true, onsubmit: function (e) {
+      e.preventDefault();
+      var name = (f.name || "").trim(), amt = mmNum(f.amount);
+      if (!name) { f.msg = L("Enter a name, e.g. Jio", "नाव टाका, उदा. Jio"); render(); return; }
+      if (!(amt > 0)) { f.msg = t("err_amount"); render(); return; }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(f.next || "")) { f.msg = t("err_date"); render(); return; }
+      var rec = { name: name.slice(0, 40), kind: f.kind, amount: amt, cycle: f.cycle, next: f.next, remind: !!f.remind };
+      var s = f.id ? data.subs.find(function (x) { return x.id === f.id; }) : null;
+      if (s) Object.assign(s, rec); else { s = Object.assign({ id: uid(), nid: nid(), createdAt: Date.now() }, rec); data.subs.push(s); }
+      save(); if (s.remind && LN()) ensurePerm().then(function (ok) { if (!ok) toast(t("notif_denied")); }); subSchedule(s); subForm = null; toast(L("Saved", "जतन केले")); go("subs");
+    } },
+      h("div", { class: "mm-chips" }, Object.keys(SUB_KINDS).map(function (k) { var kd = SUB_KINDS[k]; return h("button", { class: "chip", type: "button", "aria-pressed": String(f.kind === k), onclick: function () { f.kind = k; if (k === "mobile" && !f.id) f.cycle = "28d"; else if (!f.id && f.cycle === "28d") f.cycle = "month"; render(); }, text: kd[0] + " " + L(kd[4], kd[5]) }); })),
+      fld(L("Name", "नाव"), h("input", { type: "text", maxlength: "40", placeholder: L("e.g. Jio, Netflix, MSEB", "उदा. Jio, Netflix, MSEB"), value: f.name, oninput: function (e) { f.name = e.target.value; } })),
+      fld(L("Amount", "रक्कम"), h("input", { type: "number", inputmode: "decimal", min: "0", placeholder: "0", value: f.amount, oninput: function (e) { f.amount = e.target.value; } })),
+      fld(L("Renews every", "किती दिवसांनी"), cyc),
+      fld(L("Next renewal / due date", "पुढची तारीख"), h("input", { type: "date", value: f.next, onchange: function (e) { f.next = e.target.value; } })),
+      h("div", { class: "spread", style: "margin:8px 0" }, h("span", null, h("b", { style: "display:block", text: L("Remind me", "आठवण करा") }), h("span", { class: "small muted", text: L("2 days before and on the day, 9:00", "२ दिवस आधी व त्या दिवशी, ९:००") })), toggleBtn(f.remind, function (v) { f.remind = v; render(); }, L("Remind me", "आठवण करा"))),
+      h("p", { class: "msg err", role: "status", text: f.msg }),
+      h("button", { class: "btn primary block", type: "submit", text: t("save") }),
+      f.id ? h("button", { class: "btn danger block", type: "button", style: "margin-top:8px", onclick: function () {
+        if (!confirm(L("Delete " + f.name + "?", f.name + " काढायचे?"))) return;
+        var s = data.subs.find(function (x) { return x.id === f.id; }); if (s) cancelN([s.nid, s.nid + 1]);
+        data.subs = data.subs.filter(function (x) { return x.id !== f.id; }); save(); subForm = null; go("subs");
+      }, text: t("del") }) : null)];
+  }
+  function subsHomeCard() {
+    var tk = key(today()), due = data.subs.filter(function (s) { var d = daysBetween(tk, s.next); return d <= 3; }).sort(function (a, b) { return a.next < b.next ? -1 : 1; });
+    if (!due.length) return null;
+    var c = h("section", { class: "card" }, h("div", { class: "spread" }, h("b", { text: L("🔔 Renewals coming up", "🔔 लवकरच रिन्यू") }), h("button", { class: "linkbtn", type: "button", onclick: function () { go("subs"); }, text: t("see_all") })));
+    due.slice(0, 3).forEach(function (s) { var d = daysBetween(tk, s.next); c.appendChild(h("div", { class: "spread", style: "padding:6px 0" }, h("span", null, (SUB_KINDS[s.kind] || SUB_KINDS.other)[0] + " " + s.name + " · " + money(s.amount)), h("span", { class: "row", style: "gap:8px" }, h("span", { class: "mm-pill mm-red", text: d < 0 ? L("Overdue", "थकीत") : d === 0 ? L("Today", "आज") : d + L(" days", " दिवस") }), h("button", { class: "btn sm", type: "button", onclick: function () { subPaid(s); }, text: L("Paid", "भरले") })))); });
+    return c;
+  }
+
+  /* ---------- wiring: screens, menu, home ---------- */
+  Object.assign(SCREENS, { sms: smsScreen, summary: summaryScreen, events: eventsScreen, event: eventScreen, eventform: eventFormScreen, subs: subsScreen, subform: subFormScreen });
+  Object.assign(SUBPAGES, { sms: 1, summary: 1, events: 1, event: 1, eventform: 1, subs: 1, subform: 1 });
+  ["sms", "summary", "events", "event", "eventform", "subs", "subform"].forEach(function (s) { TAB_OF[s] = "account"; });
+  var _titleOf32 = titleOf;
+  titleOf = function (s) {
+    var T = { sms: L("Bank SMS", "बँक SMS"), summary: L("Monthly summary", "महिन्याचा हिशोब"), events: L("Events & trips", "कार्यक्रम व सहली"), event: L("Event", "कार्यक्रम"), eventform: L("Event or trip", "कार्यक्रम / सहल"), subs: L("Recharges & subscriptions", "रिचार्ज व सबस्क्रिप्शन"), subform: L("Recharge", "रिचार्ज") };
+    return T[s] || _titleOf32(s);
+  };
+  var _more32 = SCREENS.account;
+  SCREENS.account = function () {
+    mmEnsure(); var out = _more32(), grid = null;
+    (Array.isArray(out) ? out : []).some(function (el) { var g = el && el.querySelector && el.querySelector(".grid4"); if (g) { grid = g; return true; } return false; });
+    if (grid) {
+      var soon = data.subs.filter(function (s) { return daysBetween(key(today()), s.next) <= 3; }).length;
+      [["subs", "device-mobile", "#2563EB", L("Recharges", "रिचार्ज"), soon], ["events", "plane", "#0891B2", L("Events & trips", "कार्यक्रम/सहल")], ["summary", "chart-pie", "#F59E0B", L("Monthly summary", "महिन्याचा हिशोब")], ["sms", "receipt-rupee", "#16A34A", L("Bank SMS", "बँक SMS"), data.smsPending.length]].forEach(function (g) {
+        grid.insertBefore(h("button", { type: "button", "data-go": g[0], onclick: function () { if (g[0] === "summary") sumMonth = null; go(g[0]); } }, gicon(g[1], g[2], 48), h("span", { text: g[3] }), g[4] ? h("span", { class: "badge", text: String(g[4]) }) : null), grid.children[Math.min(3, grid.children.length)] || null);
+      });
+    }
+    return out;
+  };
+  var _home32 = SCREENS.home;
+  SCREENS.home = function () {
+    mmEnsure(); var out = _home32();
+    if (!Array.isArray(out)) return out;
+    var extra = [smsCard(3), summaryHomeCard(), subsHomeCard()].filter(Boolean);
+    out.splice.apply(out, [Math.min(2, out.length), 0].concat(extra));
+    return out;
+  };
+  try { scheduleSummaryNotif(); data.subs.forEach(subSchedule); } catch (e) {}
+  setTimeout(function () { scanSms(); }, 1500);
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) setTimeout(function () { scanSms(); }, 600); });
+
   function go(s) { if (location.hash === "#" + s) route(); else location.hash = s; }
   function route() {
     if (data.security && data.security.enabled && !mmUnlocked) { screen="securitylock"; render(); return; }
