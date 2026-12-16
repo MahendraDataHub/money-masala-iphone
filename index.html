@@ -261,6 +261,11 @@ input[type="number"], input[type="text"], input[type="email"], input[type="date"
 .tag.f { background: var(--accent-soft); color: var(--accent); }
 .evrow { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 8px 0; border: 0; border-bottom: 1px dashed var(--line); background: none; text-align: left; width: 100%; }
 .evrow:last-of-type { border-bottom: 0; }
+.evwrap { display: flex; align-items: center; gap: 6px; border-bottom: 1px dashed var(--line); }
+.evwrap:last-of-type { border-bottom: 0; }
+.evwrap .evrow { border-bottom: 0; flex: 1; min-width: 0; }
+.evdel { flex: none; width: 38px; height: 38px; border-radius: 10px; border: 1px solid color-mix(in srgb, #DC2626 35%, transparent); background: color-mix(in srgb, #DC2626 10%, transparent); color: #DC2626; display: grid; place-items: center; cursor: pointer; }
+.evdel svg { width: 18px; height: 18px; }
 .evrow .evdate { width: 40px; height: 40px; border-radius: 10px; background: var(--accent-soft); color: var(--accent); display: grid; place-items: center; font-weight: 800; }
 .evrow .evdate.h { background: color-mix(in srgb, var(--up) 14%, transparent); color: var(--up); }
 .evrow .evname { min-width: 0; display: grid; }
@@ -1740,10 +1745,13 @@ html.haswall { --ink: #FFFFFF; --muted: rgba(255,255,255,.82); --line: rgba(255,
   function occurs(n, k) {
     if (n.date === k) return true;
     if (k < n.date) return false;
-    if (n.repeat === "month") return k.slice(8) === n.date.slice(8);
-    if (n.repeat === "year") return k.slice(5) === n.date.slice(5);
+    var a = parse(n.date), b = parse(k);
+    /* a reminder on the 29th/30th/31st falls on the last day of shorter months (and 29 Feb on 28 Feb) */
+    if (n.repeat === "month") return b.getDate() === Math.min(a.getDate(), monthEnd(b).getDate());
+    if (n.repeat === "year") return b.getMonth() === a.getMonth() && b.getDate() === Math.min(a.getDate(), monthEnd(b).getDate());
     return false;
   }
+  function needsOneShot(date, repeat) { if (!date) return false; var d = parse(date); return (repeat === "month" && d.getDate() > 28) || (repeat === "year" && d.getMonth() === 1 && d.getDate() === 29); }
   function notesOn(k) { return data.notes.filter(function (n) { return occurs(n, k); }); }
   function nextOccur(n) {
     var tk = key(today());
@@ -1751,15 +1759,16 @@ html.haswall { --ink: #FFFFFF; --muted: rgba(255,255,255,.82); --line: rgba(255,
       var dd = Number(n.date.slice(8)), d0 = n.date > tk ? parse(n.date) : today();
       for (var i = 0; i < 14; i++) {
         var m = new Date(d0.getFullYear(), d0.getMonth() + i, 1);
-        if (dd > monthEnd(m).getDate()) continue;
-        var k = key(new Date(m.getFullYear(), m.getMonth(), dd));
+        var k = key(new Date(m.getFullYear(), m.getMonth(), Math.min(dd, monthEnd(m).getDate())));
         if (k >= tk && k >= n.date) return k;
       }
       return null;
     }
     if (n.repeat === "year") {
-      var y = today().getFullYear(), ky = y + n.date.slice(4);
-      if (ky < tk) ky = (y + 1) + n.date.slice(4);
+      var a0 = parse(n.date), y = today().getFullYear();
+      function onYear(yy) { var me = monthEnd(new Date(yy, a0.getMonth(), 1)).getDate(); return key(new Date(yy, a0.getMonth(), Math.min(a0.getDate(), me))); }
+      var ky = onYear(y);
+      if (ky < tk) ky = onYear(y + 1);
       return ky < n.date ? n.date : ky;
     }
     return n.date >= tk ? n.date : null;
@@ -1778,9 +1787,11 @@ html.haswall { --ink: #FFFFFF; --muted: rgba(255,255,255,.82); --line: rgba(255,
   function scheduleNote(n) {
     var P = LN(); if (!P || !n.remind) return Promise.resolve();
     var hm = (n.time || "09:00").split(":").map(Number), d = parse(n.date), sched;
-    if (n.repeat === "month") sched = { on: { day: d.getDate(), hour: hm[0], minute: hm[1] }, allowWhileIdle: true };
-    else if (n.repeat === "year") sched = { on: { month: d.getMonth(), day: d.getDate(), hour: hm[0], minute: hm[1] }, allowWhileIdle: true };
+    if (n.repeat === "month" && !needsOneShot(n.date, n.repeat)) sched = { on: { day: d.getDate(), hour: hm[0], minute: hm[1] }, allowWhileIdle: true };
+    else if (n.repeat === "year" && !needsOneShot(n.date, n.repeat)) sched = { on: { month: d.getMonth(), day: d.getDate(), hour: hm[0], minute: hm[1] }, allowWhileIdle: true };
     else {
+      /* one-time reminder for the next date; month-end repeats are set again each time the app opens */
+      var nk = n.repeat === "none" ? n.date : nextOccur(n); if (!nk) return Promise.resolve(); d = parse(nk);
       var at = new Date(d.getFullYear(), d.getMonth(), d.getDate(), hm[0], hm[1]);
       if (at <= new Date()) return Promise.resolve();
       sched = { at: at, allowWhileIdle: true };
@@ -1857,18 +1868,19 @@ html.haswall { --ink: #FFFFFF; --muted: rgba(255,255,255,.82); --line: rgba(255,
     if (m.getFullYear() >= 2027) evCard.appendChild(h("p", { class: "hint", text: t("tentative") }));
     out.push(evCard);
     /* upcoming reminders */
-    var up = data.notes.filter(function (n) { return n.remind; }).map(function (n) { return { n: n, k: nextOccur(n) }; })
-      .concat((data.financialEvents || []).map(function (ev) { var nx = evNext(ev, tk); return nx ? { n: { text: planName(planKind(ev)) + ": " + ev.title + (ev.amount ? " · " + money(ev.amount) : ""), time: "09:00", repeat: "none" }, k: nx } : { k: null }; }))
-      .concat(data.emis.map(function (e) { var nx = nextUnpaid(e); return nx && nx.k >= tk ? { n: { text: e.name + " · " + money(e.amount) + " (EMI " + (nx.i + 1) + "/" + e.months + ")", time: e.time || "09:00", repeat: "none" }, k: nx.k } : { k: null }; }))
+    var up = data.notes.filter(function (n) { return n.remind; }).map(function (n) { return { n: n, k: nextOccur(n), del: function () { deleteNote(n); } }; })
+      .concat((data.financialEvents || []).map(function (ev) { var nx = evNext(ev, tk); return nx ? { n: { text: planName(planKind(ev)) + ": " + ev.title + (ev.amount ? " · " + money(ev.amount) : ""), time: "09:00", repeat: "none" }, k: nx, del: function () { deletePlan(ev); } } : { k: null }; }))
+      .concat(data.emis.map(function (e) { var nx = nextUnpaid(e); return nx && nx.k >= tk ? { n: { text: e.name + " · " + money(e.amount) + " (EMI " + (nx.i + 1) + "/" + e.months + ")", time: e.time || "09:00", repeat: "none" }, k: nx.k, del: function () { deleteEmi(e); } } : { k: null }; }))
       .filter(function (x) { return x.k; })
       .sort(function (a, b) { return a.k < b.k ? -1 : a.k > b.k ? 1 : 0; }).slice(0, 6);
     var upCard = h("section", { class: "card" }, h("h2", { text: t("upcoming") }));
     if (!up.length) upCard.appendChild(h("p", { class: "hint", text: t("no_upcoming") }));
     up.forEach(function (x) {
-      upCard.appendChild(h("button", { class: "evrow", type: "button", onclick: function () { var dk = parse(x.k); st.month = monthStart(dk); st.sel = x.k; st.form = null; render(); window.scrollTo(0, 0); } },
+      upCard.appendChild(h("div", { class: "evwrap" }, h("button", { class: "evrow", type: "button", onclick: function () { var dk = parse(x.k); st.month = monthStart(dk); st.sel = x.k; st.form = null; render(); window.scrollTo(0, 0); } },
         h("span", { class: "evdate num", text: String(parse(x.k).getDate()) }),
         h("span", { class: "evname" }, h("b", { text: x.n.text }), h("span", { class: "small muted", text: F.date.format(parse(x.k)) + " · " + x.n.time + (x.n.repeat !== "none" ? " · " + t("r_" + x.n.repeat) : "") })),
-        iconEl("bell")));
+        iconEl("bell")),
+        x.del ? h("button", { class: "evdel", type: "button", "aria-label": t("del"), title: t("del"), onclick: x.del }, svi("trash", 18)) : null));
     });
     if (!isNative()) upCard.appendChild(h("p", { class: "hint", text: t("notif_web") }));
     out.push(upCard);
@@ -3380,10 +3392,28 @@ html.haswall { --ink: #FFFFFF; --muted: rgba(255,255,255,.82); --line: rgba(255,
 
   /* ---------- PIN (shared by app lock and Documents) ---------- */
   var docsUnlockedAt = 0;
-  function docsOpen() { return docsUnlockedAt && Date.now() - docsUnlockedAt < 5 * 60000; }
+  function docsOpen() { return docsUnlockedAt > 0; } /* stays open only while you are inside My documents */
   function hasPin() { return !!(data.security && data.security.pinHash && data.security.pinSalt); }
-  function setPin(pin) { var salt = uid() + uid(); return pinDigest(pin, salt).then(function (hh) { data.security.pinSalt = salt; data.security.pinHash = hh; save(); }); }
-  function checkPin(pin) { return pinDigest(pin, data.security.pinSalt || "").then(function (hh) { return hh === data.security.pinHash; }); }
+  function setPin(pin) { var salt = uid() + uid(); return pinDigest(pin, salt).then(function (hh) { data.security.pinSalt = salt; data.security.pinHash = hh; save(); return wrapDocKey(pin); }); }
+  function checkPin(pin) { return pinDigest(pin, data.security.pinSalt || "").then(function (hh) { var ok = hh === data.security.pinHash; if (ok && (!data.security.docKeyWrap || !data.security.docKey)) wrapDocKey(pin); return ok; }); }
+  /* documents key: documents in backup files are encrypted with it; the key itself is saved in the backup only locked with your PIN */
+  function b64e(buf) { var s = "", u = new Uint8Array(buf); for (var i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); }
+  function b64d(s) { var b = atob(s), u = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
+  function pinAesKey(pin, salt) {
+    return crypto.subtle.importKey("raw", new TextEncoder().encode(pin), "PBKDF2", false, ["deriveKey"]).then(function (k) {
+      return crypto.subtle.deriveKey({ name: "PBKDF2", salt: salt, iterations: 150000, hash: "SHA-256" }, k, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+    });
+  }
+  function rawAesKey(b64) { return crypto.subtle.importKey("raw", b64d(b64), "AES-GCM", false, ["encrypt", "decrypt"]); }
+  function aesEnc(k, bytes) { var iv = crypto.getRandomValues(new Uint8Array(12)); return crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, k, bytes).then(function (c) { return { i: b64e(iv), c: b64e(c) }; }); }
+  function aesDec(k, o) { return crypto.subtle.decrypt({ name: "AES-GCM", iv: b64d(o.i) }, k, b64d(o.c)); }
+  function wrapDocKey(pin) {
+    var sec = data.security; if (!sec || !hasPin()) return Promise.resolve();
+    if (!sec.docKey) sec.docKey = b64e(crypto.getRandomValues(new Uint8Array(32)));
+    var salt = crypto.getRandomValues(new Uint8Array(16));
+    return pinAesKey(pin, salt).then(function (k) { return aesEnc(k, b64d(sec.docKey)); }).then(function (o) { sec.docKeyWrap = { s: b64e(salt), i: o.i, c: o.c }; save(); }).catch(function () {});
+  }
+  function unwrapDocKey(pin, w) { return pinAesKey(pin, b64d(w.s)).then(function (k) { return aesDec(k, w); }).then(b64e); }
   function pinScreen(title, sub, onOk) {
     var creating = !hasPin(), p1 = "", p2 = "", msg = h("p", { class: "msg err", role: "status" });
     var in1 = h("input", { type: "password", inputmode: "numeric", maxlength: "8", autocomplete: creating ? "new-password" : "current-password", placeholder: creating ? t("pin_new") : t("pin_enter"), oninput: function (e) { p1 = e.target.value.replace(/\D/g, ""); e.target.value = p1; } });
@@ -3400,7 +3430,7 @@ html.haswall { --ink: #FFFFFF; --muted: rgba(255,255,255,.82); --line: rgba(255,
     return [h("section", { class: "card pinbox" }, gicon("shield-lock", "#16A34A", 64), h("h2", { text: creating ? t("pin_create_t") : title }), h("p", { class: "hint", text: creating ? t("pin_create_s") : sub }), in1, in2, msg,
       h("button", { class: "btn primary block", type: "button", style: "max-width:260px", onclick: go2, text: creating ? t("pin_set") : t("unlock") }))];
   }
-  lockScreen2 = function () { return pinScreen(t("lock_t"), t("lock_s"), function () { mmUnlocked = true; docsUnlockedAt = Date.now(); screen = "home"; location.hash = "home"; route(); }); };
+  lockScreen2 = function () { return pinScreen(t("lock_t"), t("lock_s"), function () { mmUnlocked = true; screen = "home"; location.hash = "home"; route(); }); };
   function mm3Security() {
     var sec = data.security;
     var out = [h("section", { class: "card", style: "padding-block:4px" },
@@ -3413,7 +3443,7 @@ html.haswall { --ink: #FFFFFF; --muted: rgba(255,255,255,.82); --line: rgba(255,
         toggleBtn(sec.enabled, function (v) { if (v && !hasPin()) { pinFlow = "enable"; render(); return; } sec.enabled = v; mmUnlocked = true; save(); render(); }, t("pin_lock_app"))),
       hasPin() ? srow("trash", t("pin_remove"), t("pin_remove_s"), function () {
         var old = prompt(t("pin_enter")); if (old == null) return;
-        checkPin(old).then(function (ok) { if (!ok) { toast(t("pin_wrong")); return; } sec.enabled = false; sec.pinHash = ""; sec.pinSalt = ""; docsUnlockedAt = 0; save(); toast(t("pin_removed")); render(); });
+        checkPin(old).then(function (ok) { if (!ok) { toast(t("pin_wrong")); return; } sec.enabled = false; sec.pinHash = ""; sec.pinSalt = ""; delete sec.docKeyWrap; docsUnlockedAt = 0; save(); toast(t("pin_removed")); render(); });
       }, null, "danger") : null),
       h("p", { class: "hint", text: t("pin_note") })];
     if (pinFlow) return pinScreen("", "", function () { if (pinFlow === "enable") sec.enabled = true; pinFlow = ""; mmUnlocked = true; save(); render(); });
@@ -3593,7 +3623,7 @@ html.haswall { --ink: #FFFFFF; --muted: rgba(255,255,255,.82); --line: rgba(255,
   }
   function mm3WForm() {
     var w = wEdit; if (!w) { setTimeout(function () { go("warranty"); }, 0); return []; }
-    function calcExp() { if (w.bought && Number(w.months) > 0) { var d = parse(w.bought); w.expiry = key(new Date(d.getFullYear(), d.getMonth() + Number(w.months), d.getDate() - 1)); } }
+    function calcExp() { if (w.bought && Number(w.months) > 0) { var d = parse(w.bought), m0 = new Date(d.getFullYear(), d.getMonth() + Number(w.months), 1), last = monthEnd(m0).getDate(); w.expiry = key(d.getDate() > last ? new Date(m0.getFullYear(), m0.getMonth(), last) : new Date(m0.getFullYear(), m0.getMonth(), d.getDate() - 1)); } }
     if (!w.expiry) calcExp();
     var expIn = h("input", { type: "date", value: w.expiry, onchange: function (e) { w.expiry = e.target.value; w.months = 0; } });
     return [
@@ -3686,11 +3716,21 @@ html.haswall { --ink: #FFFFFF; --muted: rgba(255,255,255,.82); --line: rgba(255,
   function fullBackup() {
     var ids = allFileIds(), files = {};
     return Promise.all(ids.map(function (id) { return fileGet(id).then(function (u) { if (u) files[id] = u; }); })).then(function () {
-      var copy = JSON.parse(JSON.stringify(data));
-      return JSON.stringify(Object.assign({ app: "Money Masala", format: 3, exportedAt: new Date().toISOString(), owner: data.profile }, copy, { files: files }));
+      var copy = JSON.parse(JSON.stringify(data)), head = { app: "Money Masala", format: 3, exportedAt: new Date().toISOString(), owner: data.profile };
+      if (copy.security) delete copy.security.docKey;
+      var docs = copy.documents || [];
+      if (!docs.length) return JSON.stringify(Object.assign(head, copy, { files: files }));
+      var docFiles = {};
+      docs.forEach(function (d) { (d.images || []).forEach(function (id) { if (files[id]) { docFiles[id] = files[id]; delete files[id]; } }); });
+      copy.documents = [];
+      var sec = data.security || {};
+      /* never put ID documents in a backup without the PIN lock */
+      if (!sec.docKey || !sec.docKeyWrap) return JSON.stringify(Object.assign(head, copy, { files: files, docsSkipped: docs.length }));
+      return rawAesKey(sec.docKey).then(function (k) { return aesEnc(k, new TextEncoder().encode(JSON.stringify({ documents: docs, files: docFiles }))); })
+        .then(function (enc) { return JSON.stringify(Object.assign(head, copy, { files: files, docsEnc: enc })); });
     });
   }
-  backupJson = function () { return JSON.stringify(Object.assign({ app: "Money Masala", format: 3, exportedAt: new Date().toISOString(), owner: data.profile }, data)); };
+  backupJson = function () { var c = JSON.parse(JSON.stringify(data)); c.documents = []; if (c.security) delete c.security.docKey; return JSON.stringify(Object.assign({ app: "Money Masala", format: 3, exportedAt: new Date().toISOString(), owner: data.profile }, c)); };
   exportBackup = function () {
     var name = "money-masala-backup" + slug() + "-" + stamp() + ".json";
     fullBackup().then(function (js) { return deliver(name, b64utf8(js), "application/json"); }).then(function () { markBackup(); if (!isNative()) toast(t("bk_done")); if (screen === "backup") render(); }).catch(function () { toast(t("file_fail")); });
@@ -3722,7 +3762,20 @@ html.haswall { --ink: #FFFFFF; --muted: rgba(255,255,255,.82); --line: rgba(255,
         ["mode", "theme", "lang", "font", "iconStyle"].forEach(function (k) { d.settings[k] = data.settings[k]; });
         if (raw.security && raw.security.pinHash) d.security = raw.security;
         var files = raw.files || {};
-        Promise.all(Object.keys(files).map(function (id) { return filePut(id, files[id]); })).catch(function () {}).then(function () {
+        var docsP = Promise.resolve(null);
+        if (raw.docsEnc && raw.security && raw.security.docKeyWrap) {
+          var pin = prompt(L("Enter the PIN you used when this backup was made, to unlock My documents", "हा बॅकअप घेतला तेव्हाचा PIN टाका (माझी कागदपत्रे उघडण्यासाठी)"));
+          docsP = pin ? unwrapDocKey(pin.replace(/\D/g, ""), raw.security.docKeyWrap).then(function (kb) {
+            return rawAesKey(kb).then(function (k) { return aesDec(k, raw.docsEnc); }).then(function (buf) {
+              var o = JSON.parse(new TextDecoder().decode(buf)); d.documents = o.documents || []; Object.keys(o.files || {}).forEach(function (id) { files[id] = o.files[id]; });
+              d.security.docKey = kb; return true;
+            });
+          }).catch(function () { return false; }) : Promise.resolve(false);
+        }
+        docsP.then(function (docsOk) {
+          if (docsOk === false) { d.documents = data.documents || []; setTimeout(function () { toast(L("Wrong PIN: My documents were not restored. Everything else was.", "चुकीचा PIN: कागदपत्रे परत आली नाहीत, बाकी सर्व आले.")); }, 1800); }
+          return Promise.all(Object.keys(files).map(function (id) { return filePut(id, files[id]); })).catch(function () {});
+        }).then(function () {
           data = d; save(); applyLook(); rescheduleAll(); toast(t("restored")); go("home");
         });
       } catch (err) { toast(t("not_backup")); }
@@ -3916,8 +3969,8 @@ html.haswall { --ink: #FFFFFF; --muted: rgba(255,255,255,.82); --line: rgba(255,
   function schedulePlan(ev) {
     var P = LN(); if (!P || !ev.remind) return Promise.resolve();
     var d = parse(ev.date), rp = ev.repeat || "none", sched;
-    if (rp === "month" && !ev.endDate) sched = { on: { day: d.getDate(), hour: 9, minute: 0 }, allowWhileIdle: true };
-    else if (rp === "year" && !ev.endDate) sched = { on: { month: d.getMonth(), day: d.getDate(), hour: 9, minute: 0 }, allowWhileIdle: true };
+    if (rp === "month" && !ev.endDate && !needsOneShot(ev.date, rp)) sched = { on: { day: d.getDate(), hour: 9, minute: 0 }, allowWhileIdle: true };
+    else if (rp === "year" && !ev.endDate && !needsOneShot(ev.date, rp)) sched = { on: { month: d.getMonth(), day: d.getDate(), hour: 9, minute: 0 }, allowWhileIdle: true };
     else { var nx = evNext(ev, key(today())); if (!nx) return Promise.resolve(); var at = parse(nx); at.setHours(9, 0, 0, 0); if (at <= new Date()) return Promise.resolve(); sched = { at: at, allowWhileIdle: true }; }
     return P.schedule({ notifications: [{ id: ev.nid, title: "Money Masala · " + planName(planKind(ev)), body: ev.title + (ev.amount ? " · " + money(ev.amount) : "") + L(" due today", " आज देय"), schedule: sched, smallIcon: "ic_stat_mm", iconColor: "#F87171" }] }).catch(function () {});
   }
@@ -4180,11 +4233,17 @@ html.haswall { --ink: #FFFFFF; --muted: rgba(255,255,255,.82); --line: rgba(255,
   rescheduleAll = (function (orig) {
     return function () { return orig().then(function () { (data.financialEvents || []).forEach(function (ev) { if (ev.remind) schedulePlan(ev); }); }); };
   })(rescheduleAll);
-  try { if (LN()) (data.financialEvents || []).forEach(function (ev) { if (ev.remind && (ev.repeat === "quarter" || ev.repeat === "half" || ev.endDate)) schedulePlan(ev); }); } catch (e) {}
+  try { if (LN()) {
+    (data.financialEvents || []).forEach(function (ev) { if (ev.remind && (ev.repeat === "quarter" || ev.repeat === "half" || ev.endDate || ((ev.repeat === "month" || ev.repeat === "year") && needsOneShot(ev.date, ev.repeat)))) schedulePlan(ev); });
+    /* EMIs: top up the reminder window every time the app opens (long loans used to stop after 24 months) */
+    data.emis.forEach(function (e) { if (e.remind) scheduleEmi(e); });
+    data.notes.forEach(function (n) { if (n.remind && needsOneShot(n.date, n.repeat)) scheduleNote(n); });
+  } } catch (e) {}
   function go(s) { if (location.hash === "#" + s) route(); else location.hash = s; }
   function route() {
     if (data.security && data.security.enabled && !mmUnlocked) { screen="securitylock"; render(); return; }
     var s = location.hash.slice(1);
+    if (s !== "docs" && s !== "doc") docsUnlockedAt = 0;
     if (!data.profile) s = "setup";
     else if (!SCREENS[s] || s === "setup") s = "home";
     var changed = s !== screen;
